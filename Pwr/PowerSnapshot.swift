@@ -1,0 +1,167 @@
+import Foundation
+import IOKit
+
+/// A point-in-time reading of the battery and power adapter, read from the
+/// `AppleSmartBattery` IORegistry entry. Every field is optional because keys
+/// vary across hardware (and desktops have no battery at all).
+struct PowerSnapshot: Equatable, Sendable {
+    // Battery
+    var hasBattery = false
+    var percent: Int?
+    var isCharging = false
+    var isPluggedIn = false
+    var isFullyCharged = false
+    var minutesToFull: Int?
+    var minutesToEmpty: Int?
+
+    /// Battery voltage in volts and current in amps (+ charging / − discharging).
+    var batteryVolts: Double?
+    var batteryAmps: Double?
+
+    var cycleCount: Int?
+    var currentCapacity_mAh: Int?
+    var fullChargeCapacity_mAh: Int?
+    /// Learned full-charge capacity; what System Settings' "Maximum Capacity" tracks.
+    var nominalCapacity_mAh: Int?
+    var designCapacity_mAh: Int?
+    var temperatureC: Double?
+
+    // Adapter
+    var adapterWatts: Int?
+    var adapterVolts: Double?
+    var adapterAmps: Double?
+    var adapterIsWireless = false
+
+    // Live telemetry
+    var wattsIn: Double?
+    var systemLoadWatts: Double?
+
+    /// Watts flowing into (+) or out of (−) the battery.
+    var batteryWatts: Double? {
+        guard let v = batteryVolts, let a = batteryAmps else { return nil }
+        return v * a
+    }
+
+    /// Nominal (learned) capacity relative to design capacity. Not clamped:
+    /// a new battery can legitimately read slightly above 100%.
+    var healthPercent: Int? {
+        guard let full = nominalCapacity_mAh ?? fullChargeCapacity_mAh,
+              let design = designCapacity_mAh, design > 0 else { return nil }
+        return Int((Double(full) / Double(design) * 100).rounded())
+    }
+
+    enum ChargeState: Equatable, Sendable {
+        /// No battery (desktop Mac): running purely on external power.
+        case externalOnly
+        case charging
+        case full
+        /// Plugged in, battery idle: Optimized Charging, a charge limit, etc.
+        case paused
+        /// Plugged in, but the charger can't keep up and the battery is draining.
+        case drainingOnAC
+        case onBattery
+    }
+
+    var state: ChargeState {
+        guard hasBattery else { return .externalOnly }
+        if isCharging { return .charging }
+        guard isPluggedIn else { return .onBattery }
+        if let w = batteryWatts, w < -0.5 { return .drainingOnAC }
+        if isFullyCharged || (percent ?? 0) >= 100 { return .full }
+        return .paused
+    }
+
+    /// A Mac with no battery service: assume it's on external power.
+    static let noBattery = PowerSnapshot(hasBattery: false, isPluggedIn: true)
+}
+
+// MARK: - Reading
+
+extension PowerSnapshot {
+    /// Returns nil if the registry read failed transiently (callers should keep
+    /// the previous value), `.noBattery` if there is no battery at all.
+    static func read() -> PowerSnapshot? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else { return .noBattery }
+        defer { IOObjectRelease(service) }
+
+        var unmanaged: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &unmanaged, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let props = unmanaged?.takeRetainedValue() as? [String: Any]
+        else { return nil }
+
+        return PowerSnapshot(props)
+    }
+
+    init(_ p: [String: Any]) {
+        let battery = p["BatteryData"] as? [String: Any] ?? [:]
+        let adapter = p["AdapterDetails"] as? [String: Any] ?? [:]
+        let telemetry = p["PowerTelemetryData"] as? [String: Any] ?? [:]
+
+        hasBattery = (p["BatteryInstalled"] as? Bool) ?? (p["CurrentCapacity"] != nil)
+        isPluggedIn = (p["ExternalConnected"] as? Bool) ?? !hasBattery
+        isCharging = (p["IsCharging"] as? Bool) ?? false
+        isFullyCharged = (p["FullyCharged"] as? Bool) ?? false
+
+        if let cur = Self.int(p["CurrentCapacity"]), let max = Self.int(p["MaxCapacity"]), max > 0 {
+            // On Apple silicon MaxCapacity is 100 and CurrentCapacity is already a percentage.
+            percent = max == 100 ? cur : Int((Double(cur) / Double(max) * 100).rounded())
+        }
+
+        minutesToFull = Self.minutes(p["AvgTimeToFull"])
+        minutesToEmpty = Self.minutes(p["AvgTimeToEmpty"])
+
+        if let mv = Self.int(p["Voltage"]) { batteryVolts = Double(mv) / 1000 }
+        if let ma = Self.signed(p["InstantAmperage"] ?? p["Amperage"]) { batteryAmps = Double(ma) / 1000 }
+
+        cycleCount = Self.int(p["CycleCount"])
+        currentCapacity_mAh = Self.int(battery["AppleRawCurrentCapacity"] ?? p["AppleRawCurrentCapacity"])
+        fullChargeCapacity_mAh = Self.int(battery["AppleRawMaxCapacity"] ?? p["AppleRawMaxCapacity"])
+        designCapacity_mAh = Self.int(battery["DesignCapacity"] ?? p["DesignCapacity"])
+        nominalCapacity_mAh = Self.int(battery["NominalChargeCapacity"] ?? p["NominalChargeCapacity"])
+        if let t = Self.int(p["Temperature"] ?? battery["Temperature"] ?? p["VirtualTemperature"]), t > 0 {
+            temperatureC = Double(t) / 100
+        }
+
+        if isPluggedIn {
+            adapterWatts = Self.int(adapter["Watts"]).flatMap { $0 > 0 ? $0 : nil }
+            if let mv = Self.int(adapter["AdapterVoltage"]), mv > 0 { adapterVolts = Double(mv) / 1000 }
+            if let ma = Self.int(adapter["Current"]), ma > 0 { adapterAmps = Double(ma) / 1000 }
+            adapterIsWireless = (adapter["IsWireless"] as? Bool) ?? false
+
+            if let mw = Self.int(telemetry["SystemPowerIn"]), mw > 0 {
+                wattsIn = Double(mw) / 1000
+            } else if let mv = Self.int(telemetry["SystemVoltageIn"]), let ma = Self.int(telemetry["SystemCurrentIn"]) {
+                wattsIn = Double(mv) * Double(ma) / 1_000_000
+            }
+        }
+
+        if let mw = Self.int(telemetry["SystemLoad"]), mw > 0 {
+            systemLoadWatts = Double(mw) / 1000
+        } else if let bw = batteryWatts, !isPluggedIn {
+            systemLoadWatts = abs(bw)
+        }
+    }
+
+    // MARK: Helpers
+
+    private static func int(_ v: Any?) -> Int? {
+        switch v {
+        case let n as NSNumber: n.intValue
+        case let i as Int: i
+        default: nil
+        }
+    }
+
+    /// IOKit hands back signed currents as large unsigned values; reinterpret the bits.
+    private static func signed(_ v: Any?) -> Int? {
+        guard let n = v as? NSNumber else { return nil }
+        return Int(Int64(bitPattern: n.uint64Value))
+    }
+
+    /// 65535 means "still calculating".
+    private static func minutes(_ v: Any?) -> Int? {
+        guard let m = int(v), m > 0, m < 65535 else { return nil }
+        return m
+    }
+}
