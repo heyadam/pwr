@@ -7,6 +7,13 @@ enum Format {
         return (w >= 0 ? "+" : "−") + value + " W"
     }
 
+    /// For small per-app figures: "0.34 W", "<0.01 W", "1.2 W".
+    static func smallWatts(_ w: Double) -> String {
+        if w < 0.01 { return "<0.01 W" }
+        if w < 1 { return String(format: "%.2f W", w) }
+        return watts(w)
+    }
+
     static func duration(minutes m: Int) -> String {
         let h = m / 60, min = m % 60
         if h == 0 { return "\(min)m" }

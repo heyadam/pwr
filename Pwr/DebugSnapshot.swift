@@ -54,14 +54,61 @@ enum DebugSnapshot {
         return session
     }
 
+    static func demoEnergy() -> EnergyReport {
+        func app(_ name: String, _ bundle: String?, _ watts: Double) -> EnergyReport.App {
+            .init(id: bundle ?? "proc:" + name, name: name, bundlePath: bundle, watts: watts)
+        }
+        return EnergyReport(cpu: 6.8, gpu: 2.1, ane: 0.4, dram: 1.3, otherChip: 0.5, apps: [
+            app("Safari", "/Applications/Safari.app", 2.4),
+            app("Xcode", "/Applications/Xcode.app", 1.6),
+            app("Music", "/System/Applications/Music.app", 0.42),
+            app("swift-frontend", nil, 0.31),
+            app("Finder", "/System/Library/CoreServices/Finder.app", 0.06),
+        ], systemProcesses: 1.9)
+    }
+
+    /// Takes two real energy samples ~1.5 s apart (blocking; debug only).
+    static func sampleEnergyBlocking() -> EnergyReport? {
+        final class Box: @unchecked Sendable { var report: EnergyReport? }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        let sampler = EnergySampler()
+        Task.detached {
+            _ = await sampler.sample()
+            try? await Task.sleep(for: .milliseconds(1500))
+            box.report = await sampler.sample()
+            done.signal()
+        }
+        done.wait()
+        return box.report
+    }
+
+    /// `Pwr --energy`: prints one real energy reading and exits.
+    static func printEnergyIfRequested() {
+        guard CommandLine.arguments.contains("--energy") else { return }
+        guard let r = sampleEnergyBlocking() else { print("energy: unavailable"); exit(1) }
+        print(String(format: "cpu %.2f  gpu %.2f  ane %.2f  dram %.2f  otherChip %.2f  (chip %.2f W)",
+                     r.cpu, r.gpu, r.ane, r.dram, r.otherChip, r.chipTotal))
+        for app in r.apps.prefix(8) { print(String(format: "  %6.3f W  %@", app.watts, app.name)) }
+        print(String(format: "  %6.3f W  System processes", r.systemProcesses))
+        exit(0)
+    }
+
     @MainActor
     static func runIfRequested() {
+        printEnergyIfRequested()
         testVisibilityIfRequested()
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count else { return }
         let dir = URL(fileURLWithPath: args[i + 1])
         let monitor = PowerMonitor()
         if args.contains("--demo-session") { monitor.debugReplaceSession(demoSession()) }
+        // Demo renders (used for the README) get made-up energy figures, so the
+        // screenshots don't publish which apps are running on this Mac.
+        if args.contains("--demo-session") {
+            monitor.debugSetEnergy(demoEnergy())
+        } else if !args.contains("--no-energy") {
+            monitor.debugSetEnergy(sampleEnergyBlocking())
+        }
         for scheme in [ColorScheme.light, .dark] {
             let view = PopoverView(monitor: monitor, tracksWindow: false)
                 .background(scheme == .dark ? Color(white: 0.16) : Color(white: 0.96))

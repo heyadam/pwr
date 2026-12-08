@@ -22,6 +22,10 @@ import os
 final class PowerMonitor {
     private(set) var snapshot: PowerSnapshot
     private(set) var sessionSummary: ChargeSession.Summary
+    /// Per-component and per-app power. Only measured while the panel is open.
+    private(set) var energy: EnergyReport?
+    @ObservationIgnored private let energySampler = EnergySampler()
+    @ObservationIgnored private var energyLoop: Task<Void, Never>?
 
     /// The live recorder. Not observed: it changes on every poll.
     @ObservationIgnored private var session: ChargeSession
@@ -36,6 +40,7 @@ final class PowerMonitor {
             Self.log.debug("panel \(self.isPanelOpen ? "opened" : "closed", privacy: .public)")
             if isPanelOpen { refresh(force: true) }
             restartLoop()
+            restartEnergyLoop()
         }
     }
 
@@ -74,6 +79,7 @@ final class PowerMonitor {
     }
 
     isolated deinit {
+        energyLoop?.cancel()
         session.save()
         observers.forEach {
             NotificationCenter.default.removeObserver($0)
@@ -155,6 +161,29 @@ final class PowerMonitor {
         }
     }
 
+    // MARK: - Energy breakdown
+
+    /// While the panel is open: take a baseline, publish the first reading after
+    /// ~1 s, then every 2 s. The sampling itself runs on the sampler's actor.
+    private func restartEnergyLoop() {
+        energyLoop?.cancel()
+        guard isPanelOpen else { return }
+        let sampler = energySampler
+        energyLoop = Task { [weak self] in
+            await sampler.reset()
+            _ = await sampler.sample()
+            var delay: Duration = .seconds(1)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                if let report = await sampler.sample(), !Task.isCancelled {
+                    self?.energy = report
+                }
+                delay = .seconds(2)
+            }
+        }
+    }
+
     // MARK: - Session
 
     private func record(_ s: PowerSnapshot) {
@@ -191,6 +220,8 @@ final class PowerMonitor {
     }
 
     #if DEBUG
+    func debugSetEnergy(_ report: EnergyReport?) { energy = report }
+
     func debugReplaceSession(_ session: ChargeSession) {
         self.session = session
         publishSession()

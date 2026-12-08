@@ -12,6 +12,8 @@ struct PopoverView: View {
             hero
             Divider()
             powerSection
+            Divider()
+            UsingPowerSection(report: monitor.energy, systemLoad: s.systemLoadWatts)
             if s.hasBattery {
                 Divider()
                 SessionChart(session: monitor.sessionSummary, chargerRating: s.adapterWatts)
