@@ -51,10 +51,13 @@ final class PowerMonitor {
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var followUp: Task<Void, Never>?
     @ObservationIgnored private var runLoopSource: CFRunLoopSource?
+    @ObservationIgnored private var smoother = PowerSmoother()
 
     init() {
+        var smoother = PowerSmoother()
         let now = PowerSnapshot.read() ?? .noBattery
-        snapshot = now
+        snapshot = smoother.smooth(now)
+        self.smoother = smoother
         let session = ChargeSession.loadSaved().flatMap { $0.canResume(onAC: now.isPluggedIn) ? $0 : nil }
             ?? ChargeSession(start: .now, onAC: now.isPluggedIn, observedStart: false)
         self.session = session
@@ -99,9 +102,11 @@ final class PowerMonitor {
 
     /// Reads the battery. With `force` (or while the panel is open) every change is
     /// published; otherwise only changes that alter the menu bar's text or icon.
+    /// The session records raw readings; what's shown is the 10 s rolling average.
     func refresh(force: Bool = false) {
-        guard let next = PowerSnapshot.read() else { return } // transient failure: keep last value
-        record(next)
+        guard let raw = PowerSnapshot.read() else { return } // transient failure: keep last value
+        record(raw)
+        let next = smoother.smooth(raw)
         if force || isPanelOpen {
             if next != snapshot { snapshot = next }
         } else {

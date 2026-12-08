@@ -47,6 +47,7 @@ Guidance for coding agents working on Pwr, a SwiftUI `MenuBarExtra` app that sho
   - Read only the IOReport total channels (`CPU Energy`, `GPU Energy`, `ANE*`, `DRAM`). The per-core and per-cluster channels are already included in them, so adding them would double-count.
   - Convert channel energy using each channel's unit label (mJ, µJ or nJ).
   - Per-app watts cover the processor only, and root-owned processes can't be read. "System processes" is the CPU total minus everything attributed to apps.
+- **Smoothing:** what's shown is a 10 s rolling average. `PowerSmoother` averages watts in, system load and battery current, and restarts on plug or unplug. `EnergySampler` time-weights its last 10 s of intervals, and an app missing from an interval counts as zero. The session graph records raw readings.
 - **IOPS run loop source:** it uses an unretained context pointer, so `deinit` must remove and invalidate it. Add it in `.commonModes`.
 
 ## Style

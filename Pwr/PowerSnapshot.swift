@@ -165,3 +165,46 @@ extension PowerSnapshot {
         return m
     }
 }
+
+// MARK: - Smoothing
+
+/// Rolling average of the live power figures (watts in, system load, battery
+/// current) over the last `window` seconds, so the panel and menu bar don't
+/// jump on every poll. Everything else passes through as read. The window
+/// restarts when the Mac is plugged in or unplugged, so it never averages
+/// across the two states.
+struct PowerSmoother {
+    static let window: TimeInterval = 10
+
+    private struct Reading {
+        let date: Date
+        let wattsIn: Double?
+        let systemLoad: Double?
+        let batteryAmps: Double?
+    }
+
+    private var readings: [Reading] = []
+    private var pluggedIn: Bool?
+
+    mutating func smooth(_ s: PowerSnapshot, at now: Date = .now) -> PowerSnapshot {
+        if s.isPluggedIn != pluggedIn {
+            readings.removeAll()
+            pluggedIn = s.isPluggedIn
+        }
+        readings.removeAll { now.timeIntervalSince($0.date) >= Self.window }
+        readings.append(Reading(date: now, wattsIn: s.wattsIn, systemLoad: s.systemLoadWatts,
+                                batteryAmps: s.batteryAmps))
+
+        // A field missing from the latest reading stays missing (row hidden).
+        var out = s
+        if s.wattsIn != nil { out.wattsIn = mean(\.wattsIn) }
+        if s.systemLoadWatts != nil { out.systemLoadWatts = mean(\.systemLoad) }
+        if s.batteryAmps != nil { out.batteryAmps = mean(\.batteryAmps) }
+        return out
+    }
+
+    private func mean(_ field: KeyPath<Reading, Double?>) -> Double? {
+        let values = readings.compactMap { $0[keyPath: field] }
+        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+    }
+}

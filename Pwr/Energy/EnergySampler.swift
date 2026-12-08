@@ -28,7 +28,12 @@ struct EnergyReport: Equatable, Sendable {
 }
 
 actor EnergySampler {
+    /// Reports are averaged over this many seconds so the figures don't bounce.
+    static let window: TimeInterval = 10
+
     private let ioReport = IOReportEnergy()
+    /// Recent per-interval reports, oldest first, with each interval's length.
+    private var recent: [(end: Date, seconds: Double, report: EnergyReport)] = []
     private var previousEnergy: [pid_t: UInt64] = [:]
     private var previousDate: Date?
     /// pid → (group key, display name, bundle path). Cleared for pids that exit.
@@ -41,11 +46,45 @@ actor EnergySampler {
         ioReport?.reset()
         previousEnergy = [:]
         previousDate = nil
+        recent = []
     }
 
-    /// Average power since the previous call. Nil on the first call after `reset()`.
+    /// Time-weighted average power over the last `window` seconds of samples.
+    /// Nil on the first call after `reset()`.
     func sample() -> EnergyReport? {
         let now = Date()
+        guard let interval = sampleInterval(now: now) else { return nil }
+        recent.append((now, interval.seconds, interval.report))
+        recent.removeAll { now.timeIntervalSince($0.end) >= Self.window }
+        return Self.average(recent.map { ($0.seconds, $0.report) })
+    }
+
+    /// Weights each interval by its length. An app missing from an interval used
+    /// nothing in it (idle or exited), so it counts as zero there.
+    static func average(_ intervals: [(seconds: Double, report: EnergyReport)]) -> EnergyReport? {
+        let total = intervals.reduce(0) { $0 + $1.seconds }
+        guard total > 0 else { return nil }
+        func avg(_ value: (EnergyReport) -> Double) -> Double {
+            intervals.reduce(0) { $0 + value($1.report) * $1.seconds } / total
+        }
+        var apps: [String: (app: EnergyReport.App, joules: Double)] = [:]
+        for (seconds, report) in intervals {
+            for app in report.apps {
+                apps[app.id, default: (app, 0)].joules += app.watts * seconds
+                apps[app.id]?.app = app // latest name and path
+            }
+        }
+        let averagedApps = apps.values
+            .map { EnergyReport.App(id: $0.app.id, name: $0.app.name, bundlePath: $0.app.bundlePath,
+                                    watts: $0.joules / total) }
+            .sorted { $0.watts > $1.watts }
+        return EnergyReport(cpu: avg(\.cpu), gpu: avg(\.gpu), ane: avg(\.ane), dram: avg(\.dram),
+                            otherChip: avg(\.otherChip), apps: averagedApps,
+                            systemProcesses: avg(\.systemProcesses))
+    }
+
+    /// Power over the interval since the previous call.
+    private func sampleInterval(now: Date) -> (seconds: Double, report: EnergyReport)? {
         let chip = ioReport?.read()
 
         var energy: [pid_t: UInt64] = [:]
@@ -73,9 +112,10 @@ actor EnergySampler {
             .sorted { $0.watts > $1.watts }
         let attributed = apps.reduce(0) { $0 + $1.watts }
 
-        return EnergyReport(cpu: chip.cpu, gpu: chip.gpu, ane: chip.ane, dram: chip.dram,
-                            otherChip: chip.otherChip, apps: apps,
-                            systemProcesses: max(0, chip.cpu - attributed))
+        let report = EnergyReport(cpu: chip.cpu, gpu: chip.gpu, ane: chip.ane, dram: chip.dram,
+                                  otherChip: chip.otherChip, apps: apps,
+                                  systemProcesses: max(0, chip.cpu - attributed))
+        return (seconds, report)
     }
 
     // MARK: - Processes
