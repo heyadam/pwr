@@ -10,16 +10,27 @@ struct MenuBarContent: Equatable {
     init(_ snapshot: PowerSnapshot, _ display: MenuBarDisplay) {
         symbol = Self.symbol(for: snapshot)
         let percent = snapshot.percent.map { "\($0)%" }
-        // Plugged in: power from the charger. On battery: what the Mac is using.
-        // Whole watts keep the status item from changing width every poll.
-        let watts = (snapshot.isPluggedIn ? snapshot.wattsIn
-                                          : snapshot.systemLoadWatts ?? snapshot.batteryWatts.map(abs))
-            .map { "\(Int($0.rounded()))W" }
+        let watts = Self.signedWatts(for: snapshot)
         text = switch display {
         case .iconOnly: nil
         case .percent: percent
         case .watts: watts ?? percent
         case .both: [percent, watts].compactMap(\.self).joined(separator: " ")
+        }
+    }
+
+    /// Direction is the point: "+25W" when power is coming in from the charger,
+    /// "−6W" when the battery is draining (on battery, or a charger too weak to keep up).
+    /// Whole watts keep the status item from changing width every poll.
+    private static func signedWatts(for snapshot: PowerSnapshot) -> String? {
+        switch snapshot.state {
+        case .onBattery:
+            let drain = snapshot.systemLoadWatts ?? snapshot.batteryWatts.map(abs)
+            return drain.map { "\u{2212}\(Int($0.rounded()))W" }
+        case .drainingOnAC:
+            return snapshot.batteryWatts.map { "\u{2212}\(Int(abs($0).rounded()))W" }
+        case .charging, .full, .paused, .externalOnly:
+            return snapshot.wattsIn.map { "+\(Int($0.rounded()))W" }
         }
     }
 

@@ -9,7 +9,7 @@ A minimal macOS menu bar app for your MacBook's battery and charger: percentage,
 
 ## Features
 
-- **Menu bar:** battery icon plus `94% 25W`. You can switch to percentage only, watts only, or icon only.
+- **Menu bar:** battery icon plus `94% +25W` while power comes in from the charger, or `94% −6W` while the battery drains. You can switch to percentage only, watts only, or icon only.
 - **Status:** charging with time to full, fully charged, charging paused (charge limit or Optimized Charging), "charger can't keep up" when the battery drains while plugged in, and on battery with time left.
 - **Power:** charger rating and negotiated voltage/current (e.g. 100 W at 20 V · 5 A), live watts from the wall, system load, and watts into or out of the battery.
 - **This Charge graph:** charger and battery wattage since you plugged in, so you can see the ramp-up, plateau and taper.
