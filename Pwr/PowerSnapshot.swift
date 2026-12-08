@@ -168,43 +168,88 @@ extension PowerSnapshot {
 
 // MARK: - Smoothing
 
+extension ContinuousClock.Instant {
+    /// Seconds elapsed since `earlier`. The continuous clock keeps counting through
+    /// sleep and ignores wall-clock changes, so rolling windows can't go stale.
+    func seconds(since earlier: Self) -> Double {
+        let d = earlier.duration(to: self).components
+        return Double(d.seconds) + Double(d.attoseconds) * 1e-18
+    }
+}
+
 /// Rolling average of the live power figures (watts in, system load, battery
 /// current) over the last `window` seconds, so the panel and menu bar don't
-/// jump on every poll. Everything else passes through as read. The window
-/// restarts when the Mac is plugged in or unplugged, so it never averages
-/// across the two states.
+/// jump on every poll. Everything else passes through as read.
+///
+/// The window restarts whenever the Mac is plugged in, unplugged, or starts or
+/// stops charging, so the averaged watts never disagree with the status line.
+/// Readings are time-weighted: the extra readings taken right after a plug
+/// event count only for the short time they cover.
 struct PowerSmoother {
-    static let window: TimeInterval = 10
+    static let window: Double = 10
 
     private struct Reading {
-        let date: Date
+        let time: ContinuousClock.Instant
         let wattsIn: Double?
         let systemLoad: Double?
         let batteryAmps: Double?
     }
 
     private var readings: [Reading] = []
-    private var pluggedIn: Bool?
+    /// When the newest reading dropped from the window was taken, so the oldest
+    /// kept reading is weighted by the time it actually covers.
+    private var droppedBefore: ContinuousClock.Instant?
+    private var state: (pluggedIn: Bool, charging: Bool)?
 
-    mutating func smooth(_ s: PowerSnapshot, at now: Date = .now) -> PowerSnapshot {
-        if s.isPluggedIn != pluggedIn {
+    mutating func smooth(_ s: PowerSnapshot, at now: ContinuousClock.Instant = .now) -> PowerSnapshot {
+        if state?.pluggedIn != s.isPluggedIn || state?.charging != s.isCharging {
             readings.removeAll()
-            pluggedIn = s.isPluggedIn
+            droppedBefore = nil
+            state = (s.isPluggedIn, s.isCharging)
         }
-        readings.removeAll { now.timeIntervalSince($0.date) >= Self.window }
-        readings.append(Reading(date: now, wattsIn: s.wattsIn, systemLoad: s.systemLoadWatts,
+        while let first = readings.first, now.seconds(since: first.time) >= Self.window {
+            droppedBefore = first.time
+            readings.removeFirst()
+        }
+        readings.append(Reading(time: now, wattsIn: s.wattsIn, systemLoad: s.systemLoadWatts,
                                 batteryAmps: s.batteryAmps))
 
         // A field missing from the latest reading stays missing (row hidden).
         var out = s
-        if s.wattsIn != nil { out.wattsIn = mean(\.wattsIn) }
-        if s.systemLoadWatts != nil { out.systemLoadWatts = mean(\.systemLoad) }
-        if s.batteryAmps != nil { out.batteryAmps = mean(\.batteryAmps) }
+        let weights = self.weights(now: now)
+        if s.wattsIn != nil { out.wattsIn = mean(\.wattsIn, weights) }
+        if s.systemLoadWatts != nil { out.systemLoadWatts = mean(\.systemLoad, weights) }
+        if s.batteryAmps != nil { out.batteryAmps = mean(\.batteryAmps, weights) }
         return out
     }
 
-    private func mean(_ field: KeyPath<Reading, Double?>) -> Double? {
-        let values = readings.compactMap { $0[keyPath: field] }
-        return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+    /// Each reading stands for the time since the one before it, clipped to the
+    /// window. With no earlier reading (just after a restart), the first one is
+    /// assumed to cover as long as the gap to the second.
+    private func weights(now: ContinuousClock.Instant) -> [Double] {
+        let windowStart = now.advanced(by: .seconds(-Self.window))
+        return readings.indices.map { i in
+            let start: ContinuousClock.Instant
+            if i > 0 {
+                start = readings[i - 1].time
+            } else if let droppedBefore {
+                start = max(droppedBefore, windowStart)
+            } else if readings.count > 1 {
+                start = readings[0].time.advanced(by: readings[0].time.duration(to: readings[1].time) * -1)
+            } else {
+                return 1
+            }
+            return max(readings[i].time.seconds(since: start), 0.001)
+        }
+    }
+
+    private func mean(_ field: KeyPath<Reading, Double?>, _ weights: [Double]) -> Double? {
+        var sum = 0.0, total = 0.0
+        for (reading, weight) in zip(readings, weights) {
+            guard let value = reading[keyPath: field] else { continue }
+            sum += value * weight
+            total += weight
+        }
+        return total > 0 ? sum / total : nil
     }
 }

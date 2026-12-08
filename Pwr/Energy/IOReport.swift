@@ -22,7 +22,7 @@ final class IOReportEnergy {
 
     private let subscription: OpaquePointer
     private let subscribedChannels: CFMutableDictionary
-    private var previous: (sample: CFDictionary, date: Date)?
+    private var previous: (sample: CFDictionary, time: ContinuousClock.Instant)?
 
     /// Joules per second per SoC component since the previous call.
     struct Reading {
@@ -67,10 +67,10 @@ final class IOReportEnergy {
     /// Average power per component since the previous call; nil on the first call.
     func read() -> Reading? {
         guard let current = createSamples(subscription, subscribedChannels, nil)?.takeRetainedValue() else { return nil }
-        let now = Date()
+        let now = ContinuousClock.now
         defer { previous = (current, now) }
         guard let previous, let delta = createDelta(previous.sample, current, nil)?.takeRetainedValue() else { return nil }
-        let seconds = now.timeIntervalSince(previous.date)
+        let seconds = now.seconds(since: previous.time)
         guard seconds > 0.2,
               let channels = (delta as NSDictionary)["IOReportChannels"] as? [NSDictionary] else { return nil }
 

@@ -33,9 +33,9 @@ actor EnergySampler {
 
     private let ioReport = IOReportEnergy()
     /// Recent per-interval reports, oldest first, with each interval's length.
-    private var recent: [(end: Date, seconds: Double, report: EnergyReport)] = []
+    private var recent: [(end: ContinuousClock.Instant, seconds: Double, report: EnergyReport)] = []
     private var previousEnergy: [pid_t: UInt64] = [:]
-    private var previousDate: Date?
+    private var previousTime: ContinuousClock.Instant?
     /// pid → (group key, display name, bundle path). Cleared for pids that exit.
     private var identityCache: [pid_t: (key: String, name: String, bundle: String?)] = [:]
 
@@ -45,17 +45,17 @@ actor EnergySampler {
     func reset() {
         ioReport?.reset()
         previousEnergy = [:]
-        previousDate = nil
+        previousTime = nil
         recent = []
     }
 
     /// Time-weighted average power over the last `window` seconds of samples.
     /// Nil on the first call after `reset()`.
     func sample() -> EnergyReport? {
-        let now = Date()
+        let now = ContinuousClock.now
         guard let interval = sampleInterval(now: now) else { return nil }
         recent.append((now, interval.seconds, interval.report))
-        recent.removeAll { now.timeIntervalSince($0.end) >= Self.window }
+        recent.removeAll { now.seconds(since: $0.end) >= Self.window }
         return Self.average(recent.map { ($0.seconds, $0.report) })
     }
 
@@ -84,7 +84,7 @@ actor EnergySampler {
     }
 
     /// Power over the interval since the previous call.
-    private func sampleInterval(now: Date) -> (seconds: Double, report: EnergyReport)? {
+    private func sampleInterval(now: ContinuousClock.Instant) -> (seconds: Double, report: EnergyReport)? {
         let chip = ioReport?.read()
 
         var energy: [pid_t: UInt64] = [:]
@@ -93,11 +93,11 @@ actor EnergySampler {
         }
         defer {
             previousEnergy = energy
-            previousDate = now
+            previousTime = now
             identityCache = identityCache.filter { energy[$0.key] != nil }
         }
-        guard let previousDate, let chip else { return nil }
-        let seconds = now.timeIntervalSince(previousDate)
+        guard let previousTime, let chip else { return nil }
+        let seconds = now.seconds(since: previousTime)
         guard seconds > 0.2 else { return nil }
 
         var byApp: [String: (name: String, bundle: String?, watts: Double)] = [:]
